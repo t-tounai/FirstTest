@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>カメラ ワイヤフレーム3D 試作</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b0f14; color: #e3ebf3; font-family: system-ui, "Noto Sans JP", sans-serif; overflow: hidden; }
+  canvas { position: fixed; left: 0; top: 0; }
+  .hide { display: none !important; }
+  button { font: inherit; font-size: 15px; min-height: 48px; padding: 6px 12px; border: 1px solid #4a6078; border-radius: 8px; background: #1a2735; color: #fff; }
+  button.main { background: #1769aa; border-color: #1769aa; font-weight: 600; }
+
+  #start { position: fixed; inset: 0; z-index: 5; overflow-y: auto; background: #0b0f14; padding: 20px 16px; box-sizing: border-box; }
+  #start h1 { font-size: 20px; margin: 0 0 16px; }
+  #start h2 { font-size: 15px; margin: 24px 0 8px; }
+  #start button { display: block; width: 100%; max-width: 420px; margin: 0 0 10px; }
+  #start table { border-collapse: collapse; font-size: 14px; }
+  #start td { padding: 5px 14px 5px 0; vertical-align: top; }
+  #message { max-width: 420px; margin: 0 0 14px; padding: 10px 12px; border-radius: 8px; background: #4a1f1f; font-size: 14px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+  #ui { position: fixed; inset: 0; z-index: 3; touch-action: none; user-select: none; -webkit-user-select: none; }
+  #info { position: absolute; left: 10px; top: calc(10px + env(safe-area-inset-top)); padding: 8px 10px; border-radius: 8px; background: rgba(10,16,24,.8); font-size: 14px; line-height: 1.6; font-variant-numeric: tabular-nums; pointer-events: none; }
+  #quit { position: absolute; right: 10px; top: calc(10px + env(safe-area-inset-top)); }
+  #hint { position: absolute; left: 50%; top: 40%; transform: translateX(-50%); width: 76%; max-width: 340px; padding: 12px; border-radius: 8px; background: rgba(10,16,24,.88); text-align: center; font-size: 15px; line-height: 1.6; pointer-events: none; }
+  #cross { position: absolute; left: 50%; top: 50%; width: 14px; height: 14px; margin: -8px 0 0 -8px; border: 1px solid #fff; border-radius: 50%; pointer-events: none; }
+  #bar { position: absolute; left: 0; right: 0; bottom: 0; padding: 10px 10px calc(10px + env(safe-area-inset-bottom)); background: rgba(10,16,24,.8); }
+  #buttons { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; max-width: 520px; margin: 0 auto; }
+  #buttons button { grid-column: span 2; padding: 6px 4px; font-size: 14px; }
+  #buttons #btnPause, #buttons #btnReset { grid-column: span 3; }
+  #bar label { display: flex; align-items: center; gap: 10px; max-width: 520px; margin: 0 auto 8px; font-size: 14px; }
+  #bar input { flex: 1; height: 32px; }
+</style>
+</head>
+<body>
+
+<div id="start">
+  <h1>カメラ ワイヤフレーム3D 試作 v3</h1>
+  <div id="message">プログラムを読み込み中です。
+この表示が消えない場合は、ファイルが途中で欠けている可能性があります。</div>
+  <button id="startAr" class="main">カメラで開始（AR）</button>
+  <button id="startDemo">見本を表示（カメラなし）</button>
+  <h2>この端末の対応状況</h2>
+  <table id="checks"></table>
+</div>
+
+<div id="ui" class="hide">
+  <div id="info"></div>
+  <button id="quit">終了</button>
+  <div id="cross"></div>
+  <div id="hint" class="hide"></div>
+  <div id="bar">
+    <label><span id="cutName"></span><input id="cut" type="range" min="0" max="100" value="70"></label>
+    <div id="buttons">
+      <button id="btnBack"></button>
+      <button id="btnLine"></button>
+      <button id="btnStep"></button>
+      <button id="btnPause" class="main"></button>
+      <button id="btnReset">正面に戻す</button>
+    </div>
+  </div>
+</div>
+
+<!-- エラーが起きたら、開始画面に表示する。本体より先に動かす -->
+<script>
+function showError(text) {
+  var box = document.getElementById("message");
+  box.innerText = text;
+  box.className = "";
+}
+window.addEventListener("error", function (e) {
+  showError("エラー: " + e.message + "\n" + e.filename + " 行 " + e.lineno);
+});
+window.addEventListener("unhandledrejection", function (e) {
+  showError("エラー: " + e.reason);
+});
+</script>
+
+<!-- 点の処理 -->
+<script id="vs" type="text/plain">
+uniform mat4 uWorld;
+attribute vec2 edge;       // x=段差のふち  y=折れ目
+varying vec3 vWorld;
+varying vec3 vNormal;
+varying vec2 vEdge;
+varying float vDistance;
+void main() {
+  vWorld = (uWorld * vec4(position, 1.0)).xyz;
+  vNormal = mat3(uWorld) * normal;
+  vEdge = edge;
+  vDistance = -position.z;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}
+</script>
+
+<!-- 面の塗り方: 線の上なら距離の色、それ以外は透明か黒 -->
+<script id="fs" type="text/plain">
+uniform float uStep;
+uniform bool uOutline;
+uniform bool uFill;
+uniform float uMax;
+varying vec3 vWorld;
+varying vec3 vNormal;
+varying vec2 vEdge;
+varying float vDistance;
+
+// 部屋の中の位置 p が、間隔 uStep の区切りの上にあるか
+bool onLine(float p, float n) {
+  float q = p / uStep;
+  float w = fwidth(q);                 // 1画素で進む量
+  if (abs(n) > 0.8) { return false; }  // 区切りと平行な面は、べた塗りになるので描かない
+  if (w > 0.4) { return false; }       // 線が詰まりすぎる所は描かない
+  return abs(q - floor(q + 0.5)) < w;
+}
+
+void main() {
+  bool hit = vEdge.x > 0.6;
+  if (uOutline) {
+    hit = hit || vEdge.y > 0.5;
+  } else {
+    vec3 n = normalize(vNormal);
+    bool x = onLine(vWorld.x, n.x);
+    bool y = onLine(vWorld.y, n.y);
+    bool z = onLine(vWorld.z, n.z);
+    hit = hit || x || y || z;
+  }
+  if (!hit && !uFill) { discard; }
+  // 近い=赤 → 遠い=青
+  float h = 3.72 * clamp(vDistance / uMax, 0.0, 1.0);
+  vec3 c = clamp(abs(mod(h + vec3(0.0, 4.0, 2.0), 6.0) - 3.0) - 1.0, 0.1, 1.0);
+  gl_FragColor = vec4(hit ? c : vec3(0.0), 1.0);
+}
+</script>
+
+<!-- 見本の部屋 -->
+<script>
+// カメラ(高さ1.3m)から (dx, dy, 前へ1) の向きに進み、最初に当たる物までの距離
+function demoDepth(eyeX, dx, dy) {
+  var best = 4.5;                                      // 奥の壁
+  if (dy < 0) { best = Math.min(best, -1.3 / dy); }    // 床
+
+  // 箱: x -1.0～-0.2、高さ0～0.8、奥行き2.2～3.0
+  var near = 2.2;
+  var far = 3.0;
+  var x1 = (-1.0 - eyeX) / dx;
+  var x2 = (-0.2 - eyeX) / dx;
+  var y1 = -1.3 / dy;
+  var y2 = -0.5 / dy;
+  near = Math.max(near, Math.min(x1, x2), Math.min(y1, y2));
+  far = Math.min(far, Math.max(x1, x2), Math.max(y1, y2));
+  if (near <= far) { best = Math.min(best, near); }
+
+  // 球: 中心(0.5, 高さ0.75, 奥行き2.4) 半径0.45
+  var sx = 0.5 - eyeX;
+  var sy = -0.55;
+  var sz = 2.4;
+  var a = dx * dx + dy * dy + 1;
+  var b = dx * sx + dy * sy + sz;
+  var c = sx * sx + sy * sy + sz * sz - 0.45 * 0.45;
+  var h = b * b - a * c;
+  if (h > 0) { best = Math.min(best, (b - Math.sqrt(h)) / a); }
+  return best;
+}
+</script>
+
+<script src="camera3.js" onerror="showError('camera3.js が見つかりません。このHTMLと同じ場所に置いてください。')"></script>
+</body>
+</html>
