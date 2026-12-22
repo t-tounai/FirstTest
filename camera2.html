@@ -1,0 +1,626 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>カメラ ワイヤフレーム3D 試作</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b0f14; color: #e3ebf3; font-family: system-ui, "Noto Sans JP", sans-serif; overflow: hidden; }
+  canvas { position: fixed; left: 0; top: 0; }
+  .hide { display: none !important; }
+  button { font: inherit; font-size: 15px; min-height: 48px; padding: 6px 12px; border: 1px solid #4a6078; border-radius: 8px; background: #1a2735; color: #fff; }
+  button.main { background: #1769aa; border-color: #1769aa; font-weight: 600; }
+
+  #start { position: fixed; inset: 0; z-index: 5; overflow-y: auto; background: #0b0f14; padding: 20px 16px; box-sizing: border-box; }
+  #start h1 { font-size: 20px; margin: 0 0 16px; }
+  #start h2 { font-size: 15px; margin: 24px 0 8px; }
+  #start button { display: block; width: 100%; max-width: 420px; margin: 0 0 10px; }
+  #start table { border-collapse: collapse; font-size: 14px; }
+  #start td { padding: 5px 14px 5px 0; vertical-align: top; }
+  #message { max-width: 420px; margin: 0 0 14px; padding: 10px 12px; border-radius: 8px; background: #4a1f1f; font-size: 14px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+  #ui { position: fixed; inset: 0; z-index: 3; touch-action: none; user-select: none; -webkit-user-select: none; }
+  #info { position: absolute; left: 10px; top: calc(10px + env(safe-area-inset-top)); padding: 8px 10px; border-radius: 8px; background: rgba(10,16,24,.8); font-size: 14px; line-height: 1.6; font-variant-numeric: tabular-nums; pointer-events: none; }
+  #quit { position: absolute; right: 10px; top: calc(10px + env(safe-area-inset-top)); }
+  #hint { position: absolute; left: 50%; top: 40%; transform: translateX(-50%); width: 76%; max-width: 340px; padding: 12px; border-radius: 8px; background: rgba(10,16,24,.88); text-align: center; font-size: 15px; line-height: 1.6; pointer-events: none; }
+  #cross { position: absolute; left: 50%; top: 50%; width: 14px; height: 14px; margin: -8px 0 0 -8px; border: 1px solid #fff; border-radius: 50%; pointer-events: none; }
+  #bar { position: absolute; left: 0; right: 0; bottom: 0; padding: 10px 10px calc(10px + env(safe-area-inset-bottom)); background: rgba(10,16,24,.8); }
+  #buttons { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; max-width: 520px; margin: 0 auto; }
+  #bar label { display: flex; align-items: center; gap: 10px; max-width: 520px; margin: 0 auto 8px; font-size: 14px; }
+  #bar input { flex: 1; height: 32px; }
+</style>
+</head>
+<body>
+
+<div id="start">
+  <h1>カメラ ワイヤフレーム3D 試作 v2</h1>
+  <div id="message">プログラムを読み込み中です。
+この表示が消えない場合は、ファイルが途中で欠けている可能性があります。</div>
+  <button id="startAr" class="main">カメラで開始（AR）</button>
+  <button id="startDemo">見本を表示（カメラなし）</button>
+  <h2>この端末の対応状況</h2>
+  <table id="checks"></table>
+</div>
+
+<div id="ui" class="hide">
+  <div id="info"></div>
+  <button id="quit">終了</button>
+  <div id="cross"></div>
+  <div id="hint" class="hide"></div>
+  <div id="bar">
+    <label>段差で線を切る<input id="cut" type="range" min="0" max="100" value="70"></label>
+    <div id="buttons">
+      <button id="btnBack"></button>
+      <button id="btnGrid"></button>
+      <button id="btnPause" class="main"></button>
+      <button id="btnReset">正面に戻す</button>
+    </div>
+  </div>
+</div>
+
+<!-- エラーが起きたら、開始画面に表示する。本体より先に動かす -->
+<script>
+function showError(text) {
+  var box = document.getElementById("message");
+  box.innerText = text;
+  box.className = "";
+}
+window.addEventListener("error", function (e) {
+  showError("エラー: " + e.message + "\n" + e.filename + " 行 " + e.lineno);
+});
+window.addEventListener("unhandledrejection", function (e) {
+  showError("エラー: " + e.reason);
+});
+</script>
+
+<script>
+"use strict";
+
+// Three.js r188 をネットから読み込み、終わったら main() を動かす
+import("https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.module.js").then(main, function (e) {
+  showError("Three.jsを読み込めません。通信状態を確認してください。\n" + e);
+});
+
+function main(THREE) {
+
+// ============================================================
+// 1. 設定と状態
+// ============================================================
+var MAX_DISTANCE = 5.0;              // これより遠い点は表示しない(m)
+var GRID_SIZES = [24, 40, 72];       // 画面の短い辺を何マスに分けるか
+var GRID_NAMES = ["粗い", "中", "細かい"];
+
+var mode = "";          // "ar"=カメラ  "demo"=見本  ""=開始画面
+var session = null;     // ARのセッション
+var gridLevel = 1;
+var blackBack = false;  // true=黒背景に線だけ
+var paused = false;
+
+// 指で回した視点（黒背景のとき、または一時停止中に使う）
+var yaw = 0;
+var pitch = 0;
+var zoom = 1;
+var pivot = 2;          // 回転の中心までの距離(m)
+
+// カメラ映像に重ねている間は、線がずれるので回せない
+function canRotate() { return paused || blackBack; }
+
+function el(id) { return document.getElementById(id); }
+
+// ============================================================
+// 2. Three.js の準備
+// ============================================================
+var renderer = null;
+var scene = null;
+var camera = null;
+var lines = null;
+var blackPlane = null;
+
+function setupThree() {
+  renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+  renderer.setPixelRatio(1);          // 1にすると線が太く見える
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.xr.enabled = true;
+  renderer.xr.setReferenceSpaceType("local");
+  renderer.xr.setFramebufferScaleFactor(0.7);
+  document.body.appendChild(renderer.domElement);
+
+  scene = new THREE.Scene();
+  camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.05, 100);
+
+  lines = new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ vertexColors: true }));
+  lines.frustumCulled = false;
+  lines.matrixAutoUpdate = false;
+  scene.add(lines);
+
+  // 画面全体を黒く塗る板（カメラ映像を隠す）
+  blackPlane = new THREE.Mesh(
+    new THREE.PlaneGeometry(2, 2),
+    new THREE.ShaderMaterial({
+      vertexShader: "void main() { gl_Position = vec4(position.xy, 0.0, 1.0); }",
+      fragmentShader: "void main() { gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0); }",
+      depthTest: false,
+      depthWrite: false
+    })
+  );
+  blackPlane.frustumCulled = false;
+  blackPlane.renderOrder = -1;
+  scene.add(blackPlane);
+}
+
+window.addEventListener("resize", function () {
+  if (renderer === null || mode === "ar") { return; }
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+});
+
+// ============================================================
+// 3. 格子を作る
+//    getDepth(u, v) … 画面の位置(左上0,0 右下1,1)の距離(m)を返す関数。不明なら0
+//    p              … カメラの投影行列(16個の数値)
+//    点の座標は「カメラから見た位置」で作る
+// ============================================================
+var gridCols = 0;
+var gridRows = 0;
+var depths = null;
+var positions = null;
+var colors = null;
+var lineIndex = null;
+var validRatio = 0;       // 距離が取れた点の割合(0～1)
+var centerDistance = 0;
+
+// 格子の数が変わったときだけ、入れ物を作り直す
+function prepareGrid(cols, rows) {
+  if (cols === gridCols && rows === gridRows) { return; }
+  gridCols = cols;
+  gridRows = rows;
+  var count = (cols + 1) * (rows + 1);
+  depths = new Float32Array(count);
+  positions = new THREE.BufferAttribute(new Float32Array(count * 3), 3);
+  colors = new THREE.BufferAttribute(new Float32Array(count * 3), 3);
+  lineIndex = new THREE.BufferAttribute(new Uint32Array(count * 4), 1);
+  positions.setUsage(THREE.DynamicDrawUsage);
+  colors.setUsage(THREE.DynamicDrawUsage);
+  lineIndex.setUsage(THREE.DynamicDrawUsage);
+
+  lines.geometry.dispose();
+  lines.geometry = new THREE.BufferGeometry();
+  lines.geometry.setAttribute("position", positions);
+  lines.geometry.setAttribute("color", colors);
+  lines.geometry.setIndex(lineIndex);
+}
+
+function updateGrid(getDepth, p) {
+  // 3-1. マスがほぼ正方形になるように、縦横の数を決める
+  var heightPerWidth = p[0] / p[5];
+  var size = GRID_SIZES[gridLevel];
+  if (heightPerWidth >= 1) {
+    prepareGrid(size, Math.round(size * heightPerWidth));
+  } else {
+    prepareGrid(Math.round(size / heightPerWidth), size);
+  }
+
+  // 3-2. 各点の距離を読み、3Dの座標と色にする
+  var color = new THREE.Color();
+  var n = 0;
+  var validCount = 0;
+  for (var row = 0; row <= gridRows; row++) {
+    for (var col = 0; col <= gridCols; col++) {
+      var u = col / gridCols;
+      var v = row / gridRows;
+      var d = getDepth(u, v);
+      if (d > 0) { validCount++; }
+      if (d > MAX_DISTANCE) { d = 0; }
+      depths[n] = d;
+      positions.array[n * 3]     = (u * 2 - 1 + p[8]) * d / p[0];
+      positions.array[n * 3 + 1] = (1 - v * 2 + p[9]) * d / p[5];
+      positions.array[n * 3 + 2] = -d;
+      color.setHSL(0.62 * d / MAX_DISTANCE, 1, 0.55);   // 近い=赤 → 遠い=青
+      colors.array[n * 3]     = color.r;
+      colors.array[n * 3 + 1] = color.g;
+      colors.array[n * 3 + 2] = color.b;
+      n++;
+    }
+  }
+  validRatio = validCount / n;
+  centerDistance = getDepth(0.5, 0.5);
+  positions.needsUpdate = true;
+  colors.needsUpdate = true;
+
+  connectLines();
+}
+
+// 3-3. となり同士を線で結ぶ。距離の差が大きい所は結ばない
+function connectLines() {
+  var limit = 1.0 - el("cut").value / 100 * 0.95;    // 許す差の割合（右ほど小さい）
+  var lineCount = 0;
+
+  function connect(a, b) {
+    var da = depths[a];
+    var db = depths[b];
+    if (da === 0 || db === 0) { return; }
+    if (Math.abs(da - db) > Math.min(da, db) * limit) { return; }
+    lineIndex.array[lineCount * 2] = a;
+    lineIndex.array[lineCount * 2 + 1] = b;
+    lineCount++;
+  }
+
+  for (var row = 0; row <= gridRows; row++) {
+    for (var col = 0; col <= gridCols; col++) {
+      var n = row * (gridCols + 1) + col;
+      if (col < gridCols) { connect(n, n + 1); }              // 右の点へ
+      if (row < gridRows) { connect(n, n + gridCols + 1); }   // 下の点へ
+    }
+  }
+  lineIndex.needsUpdate = true;
+  lines.geometry.setDrawRange(0, lineCount * 2);
+}
+
+// ============================================================
+// 4. 毎フレームの処理
+// ============================================================
+var updateCount = 0;
+var fps = 0;
+var lastInfoTime = 0;
+var depthError = "";
+
+function loop(time, frame) {
+  if (mode === "ar") { stepAr(frame); }
+  if (mode === "demo") { stepDemo(time); }
+  if (mode === "") { return; }
+
+  blackPlane.visible = canRotate();
+  renderer.render(scene, camera);
+
+  if (time - lastInfoTime > 500) {
+    fps = updateCount * 1000 / (time - lastInfoTime);
+    updateCount = 0;
+    lastInfoTime = time;
+    showInfo();
+  }
+}
+
+function stepAr(frame) {
+  if (!frame) { return; }
+  var pose = frame.getViewerPose(renderer.xr.getReferenceSpace());
+  if (!pose) { return; }
+  var view = pose.views[0];
+
+  if (paused) {
+    placeLines(view.transform.matrix);
+    return;
+  }
+
+  var info = null;
+  try {
+    info = frame.getDepthInformation(view);
+    depthError = "";
+  } catch (e) {
+    depthError = e.name + ": " + e.message;
+  }
+  if (!info) { return; }
+
+  updateGrid(function (u, v) { return info.getDepthInMeters(u, v); }, view.projectionMatrix);
+  placeLines(view.transform.matrix);
+  updateCount++;
+}
+
+// 線を置く。cameraMatrix=カメラの位置と向き。回せる状態なら、指で回した分を加える
+function placeLines(cameraMatrix) {
+  lines.matrix.fromArray(cameraMatrix);
+  if (canRotate()) {
+    var m = new THREE.Matrix4();
+    lines.matrix.multiply(m.makeTranslation(0, 0, -pivot * zoom));
+    lines.matrix.multiply(m.makeRotationX(pitch));
+    lines.matrix.multiply(m.makeRotationY(yaw));
+    lines.matrix.multiply(m.makeTranslation(0, 0, pivot));
+  }
+  lines.matrixWorldNeedsUpdate = true;
+}
+
+function showInfo() {
+  var text = "";
+  if (paused) {
+    text = "一時停止中";
+  } else {
+    text = "更新 " + fps.toFixed(0) + " fps";
+  }
+  if (centerDistance > 0) {
+    text += "\n中央 " + centerDistance.toFixed(2) + " m";
+  } else {
+    text += "\n中央 -- m";
+  }
+  text += "\n深度 " + Math.round(validRatio * 100) + " %";
+  el("info").innerText = text;
+
+  var hint = "";
+  if (mode === "ar" && !paused) {
+    if (session !== null && !hasDepth(session)) {
+      hint = "ARは起動しましたが、深度機能が使えません。\nこの画面を撮って知らせてください。\n" + getSessionText(session);
+    } else if (depthError !== "") {
+      hint = "深度の取得でエラー\n" + depthError;
+    } else if (validRatio < 0.1) {
+      hint = "スマホをゆっくり左右に動かしてください";
+    }
+  }
+  el("hint").innerText = hint;
+  el("hint").classList.toggle("hide", hint === "");
+}
+
+// ============================================================
+// 5. カメラ(AR)の開始
+// ============================================================
+function hasDepth(s) {
+  return s.enabledFeatures && s.enabledFeatures.indexOf("depth-sensing") >= 0;
+}
+
+function getSessionText(s) {
+  return "有効な機能: " + (s.enabledFeatures ? s.enabledFeatures.join(", ") : "不明");
+}
+
+async function startAr() {
+  showMessage("");
+  var step = "ARの起動";
+  try {
+    if (!navigator.xr) {
+      throw new Error("このブラウザにはWebXRがありません。HTTPSのURLを、AndroidのChromeで開いてください。");
+    }
+    // 深度は optional にする。使えない端末でもARは起動し、どこで止まったか分かる
+    var newSession = await navigator.xr.requestSession("immersive-ar", {
+      optionalFeatures: ["depth-sensing", "dom-overlay"],
+      depthSensing: {
+        usagePreference: ["cpu-optimized"],
+        dataFormatPreference: ["luminance-alpha", "float32"]
+      },
+      domOverlay: { root: el("ui") }
+    });
+    session = newSession;
+    session.addEventListener("end", function () {
+      session = null;
+      showStart();
+    });
+    step = "描画の準備";
+    showScreen("ar");
+    await renderer.xr.setSession(session);
+  } catch (e) {
+    if (session !== null) { session.end(); }
+    showMessage(step + "で止まりました。\n" + e.name + ": " + e.message);
+  }
+}
+
+// ============================================================
+// 6. 見本（カメラなし）: 床・奥の壁・箱・球の距離を計算で作る
+// ============================================================
+function stepDemo(time) {
+  if (!paused) {
+    var eyeX = Math.sin(time / 1500) * 0.35;
+    var p = camera.projectionMatrix.elements;
+    updateGrid(function (u, v) {
+      return demoDepth(eyeX, (u * 2 - 1) / p[0], (1 - v * 2) / p[5]);
+    }, p);
+    updateCount++;
+  }
+  placeLines(camera.matrixWorld.elements);
+}
+
+// カメラ(高さ1.3m)から (dx, dy, 前へ1) の向きに進み、最初に当たる物までの距離
+function demoDepth(eyeX, dx, dy) {
+  var best = 4.5;                                      // 奥の壁
+  if (dy < 0) { best = Math.min(best, -1.3 / dy); }    // 床
+
+  // 箱: x -1.0～-0.2、高さ0～0.8、奥行き2.2～3.0
+  var near = 2.2;
+  var far = 3.0;
+  var x1 = (-1.0 - eyeX) / dx;
+  var x2 = (-0.2 - eyeX) / dx;
+  var y1 = -1.3 / dy;
+  var y2 = -0.5 / dy;
+  near = Math.max(near, Math.min(x1, x2), Math.min(y1, y2));
+  far = Math.min(far, Math.max(x1, x2), Math.max(y1, y2));
+  if (near <= far) { best = Math.min(best, near); }
+
+  // 球: 中心(0.5, 高さ0.75, 奥行き2.4) 半径0.45
+  var sx = 0.5 - eyeX;
+  var sy = -0.55;
+  var sz = 2.4;
+  var a = dx * dx + dy * dy + 1;
+  var b = dx * sx + dy * sy + sz;
+  var c = sx * sx + sy * sy + sz * sz - 0.45 * 0.45;
+  var h = b * b - a * c;
+  if (h > 0) { best = Math.min(best, (b - Math.sqrt(h)) / a); }
+  return best;
+}
+
+// ============================================================
+// 7. 画面の切り替えとボタン
+// ============================================================
+function showMessage(text) {
+  el("message").innerText = text;
+  el("message").classList.toggle("hide", text === "");
+}
+
+function showScreen(newMode) {
+  mode = newMode;
+  paused = false;
+  blackBack = false;
+  resetView();
+  validRatio = 0;
+  centerDistance = 0;
+  depthError = "";
+  lines.geometry.setDrawRange(0, 0);
+  el("start").classList.add("hide");
+  el("ui").classList.remove("hide");
+  showButtons();
+  showInfo();
+}
+
+function showStart() {
+  mode = "";
+  el("ui").classList.add("hide");
+  el("start").classList.remove("hide");
+}
+
+function showButtons() {
+  el("btnBack").innerText = blackBack ? "背景: 黒" : "背景: カメラ";
+  el("btnGrid").innerText = "格子: " + GRID_NAMES[gridLevel];
+  el("btnPause").innerText = paused ? "再開" : "一時停止";
+  el("btnReset").disabled = !canRotate();
+  el("btnReset").style.opacity = canRotate() ? 1 : 0.4;
+  el("btnBack").disabled = paused;
+  el("btnBack").style.opacity = paused ? 0.4 : 1;
+  el("btnGrid").disabled = paused;
+  el("btnGrid").style.opacity = paused ? 0.4 : 1;
+  el("cross").classList.toggle("hide", canRotate());
+}
+
+function resetView() {
+  yaw = 0;
+  pitch = 0;
+  zoom = 1;
+}
+
+// 見えている点の平均距離。ここを中心に回す
+function averageDistance() {
+  if (depths === null) { return 2; }
+  var sum = 0;
+  var count = 0;
+  for (var i = 0; i < depths.length; i++) {
+    if (depths[i] > 0) {
+      sum += depths[i];
+      count++;
+    }
+  }
+  return count > 0 ? sum / count : 2;
+}
+
+el("startAr").addEventListener("click", startAr);
+
+el("startDemo").addEventListener("click", function () {
+  showMessage("");
+  showScreen("demo");
+});
+
+el("quit").addEventListener("click", function () {
+  if (session !== null) {
+    session.end();
+  } else {
+    showStart();
+  }
+});
+
+el("btnBack").addEventListener("click", function () {
+  blackBack = !blackBack;
+  resetView();
+  if (blackBack) {
+    // 正面からだと平らな網に見えるので、少し斜めから始める
+    yaw = 0.4;
+    pitch = 0.3;
+    pivot = averageDistance();
+  }
+  showButtons();
+});
+
+el("btnGrid").addEventListener("click", function () {
+  gridLevel = (gridLevel + 1) % GRID_SIZES.length;
+  showButtons();
+});
+
+el("btnPause").addEventListener("click", function () {
+  if (depths === null) { return; }
+  paused = !paused;
+  if (!blackBack) {
+    resetView();
+    pivot = averageDistance();
+  }
+  showButtons();
+  showInfo();
+});
+
+el("btnReset").addEventListener("click", resetView);
+
+el("cut").addEventListener("input", function () {
+  if (depths !== null) { connectLines(); }
+});
+
+// 指の操作（黒背景のとき、または一時停止中）: 1本=回す、2本=拡大縮小
+var touches = {};
+
+function touchDistance() {
+  var ids = Object.keys(touches);
+  var a = touches[ids[0]];
+  var b = touches[ids[1]];
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+el("ui").addEventListener("pointerdown", function (e) {
+  if (e.target !== el("ui")) { return; }
+  touches[e.pointerId] = { x: e.clientX, y: e.clientY };
+});
+
+window.addEventListener("pointermove", function (e) {
+  var t = touches[e.pointerId];
+  if (!t) { return; }
+  var count = Object.keys(touches).length;
+  var before = 0;
+  if (count === 2) { before = touchDistance(); }
+  var moveX = e.clientX - t.x;
+  var moveY = e.clientY - t.y;
+  t.x = e.clientX;
+  t.y = e.clientY;
+  if (!canRotate()) { return; }
+  if (count === 1) {
+    yaw += moveX * 0.008;
+    pitch += moveY * 0.008;
+    pitch = Math.max(-1.57, Math.min(1.57, pitch));
+  }
+  if (count === 2 && touchDistance() > 0) {
+    zoom *= before / touchDistance();
+    zoom = Math.max(0.2, Math.min(5, zoom));
+  }
+});
+
+function touchEnd(e) { delete touches[e.pointerId]; }
+window.addEventListener("pointerup", touchEnd);
+window.addEventListener("pointercancel", touchEnd);
+
+// ============================================================
+// 8. 対応状況の確認と開始
+// ============================================================
+function addCheck(name, result) {
+  var row = el("checks").insertRow();
+  row.insertCell().innerText = name;
+  row.insertCell().innerText = result;
+}
+
+async function checkDevice() {
+  addCheck("HTTPS", window.isSecureContext ? "OK" : "NG（HTTPSのURLで開いてください）");
+  addCheck("WebXR", navigator.xr ? "OK" : "NG（このブラウザでは使えません）");
+  if (navigator.xr) {
+    var text = "";
+    try {
+      var ok = await navigator.xr.isSessionSupported("immersive-ar");
+      text = ok ? "OK" : "NG（「Google Play開発者サービス（AR）」を確認）";
+    } catch (e) {
+      text = "NG（" + e.name + ": " + e.message + "）";
+    }
+    addCheck("AR（ARCore）", text);
+  }
+  addCheck("深度", "開始後に判定します");
+}
+
+showMessage("");
+try {
+  setupThree();
+  addCheck("WebGL", "OK");
+  renderer.setAnimationLoop(loop);
+} catch (e) {
+  addCheck("WebGL", "NG");
+  showMessage("WebGLを開始できません。\n" + e.name + ": " + e.message);
+}
+checkDevice();
+
+} // main の終わり
+</script>
+</body>
+</html>
